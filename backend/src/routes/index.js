@@ -1,8 +1,10 @@
 const express = require('express');
-const sitesRouter = require('./sites');
 
 const router = express.Router();
 
-router.use('/sites', sitesRouter);
+router.use('/auth', require('./auth'));
+router.use('/users', require('./users'));
+router.use('/sites', require('./sites'));
+router.use('/issues', require('./issues'));
 
 module.exports = router;

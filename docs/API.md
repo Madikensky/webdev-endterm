@@ -1,161 +1,182 @@
-# Site-Tracker API
+# Site Tracker API
 
-REST API for managing construction/monitoring sites. All bodies are JSON.
+REST API for tracking construction sites and the issues reported on them.
 
-- **Base URL:** `http://localhost:3000`
-- **Content-Type:** `application/json` for requests with a body
+- **Base URL:** `http://localhost:3000` (backend) or `http://localhost:8080` (through the frontend's nginx proxy, same `/api` paths)
+- **Format:** JSON requests and responses (`Content-Type: application/json`)
+- **Auth:** a JWT stored in an `httpOnly` cookie named `token`, set by signup/login and cleared by logout. Send it back with every request (browsers and Postman do this automatically).
+- **Postman:** `postman/site-tracker.postman_collection.json` (46 requests, with tests; runs top to bottom).
 
-## The `Site` object
+## Access levels
 
-| Field | Type | Notes |
+| Level | Who | Can do |
 |---|---|---|
-| `id` | integer | assigned by the database |
-| `name` | string | required, non-empty |
-| `address` | string \| null | optional |
-| `city` | string \| null | optional |
-| `status` | string | optional, defaults to `active` |
-| `created_at` | timestamp | set by the database |
+| Guest | no cookie | read sites and issues, sign up, log in |
+| User | logged in | everything a guest can, plus create sites, report issues, manage own data |
+| Owner | creator of a site | edit/delete that site; change or delete any issue on it |
+| Author | creator of an issue | edit/delete that issue |
+| Admin | `role = ADMIN` | edit/delete any site or issue |
+
+## Response conventions
+
+Success with a body:
 
 ```json
-{
-  "id": 1,
-  "name": "Central Tower",
-  "address": "12 Abay Ave",
-  "city": "Almaty",
-  "status": "active",
-  "created_at": "2026-10-29T23:38:14.566Z"
-}
+{ "data": { } }
 ```
+
+Lists add pagination info:
+
+```json
+{ "data": [ ], "meta": { "page": 1, "limit": 10, "total": 42, "totalPages": 5 } }
+```
+
+Errors always use one shape:
+
+```json
+{ "error": { "message": "Validation failed", "details": [ { "field": "email", "message": "Invalid email address" } ] } }
+```
+
+`details` is present only for validation errors (400).
+
+| Status | Meaning |
+|---|---|
+| 200 | OK |
+| 201 | Created |
+| 204 | Deleted / logged out (no body) |
+| 400 | Validation failed or malformed JSON |
+| 401 | Not logged in, bad credentials, or wrong current password |
+| 403 | Logged in but not allowed (not the owner/author) |
+| 404 | Resource or route not found |
+| 409 | Duplicate (email already registered) |
+| 500 | Unexpected server error |
+
+## Data models
+
+**User** `{ id, email, name, role: USER|ADMIN, createdAt }` (the password hash is never returned)
+
+**Site** `{ id, name, address|null, city|null, status: ACTIVE|PAUSED|COMPLETED, createdAt, ownerId, owner: {id, name}, _count: {issues} }`
+
+**Issue** `{ id, title, description|null, severity: LOW|MEDIUM|HIGH, status: OPEN|IN_PROGRESS|RESOLVED, createdAt, siteId, authorId, author: {id, name}, site: {id, name, ownerId} }`
+
+Relations: a User owns many Sites; a Site has many Issues; a User authors many Issues. Deleting a user deletes their sites and issues; deleting a site deletes its issues.
+
+## Common list query parameters
+
+Every list endpoint accepts:
+
+| Param | Default | Notes |
+|---|---|---|
+| `page` | 1 | integer >= 1 |
+| `limit` | 10 | 1 to 50 |
+| `sort` | `createdAt` | field whitelist per endpoint (below); anything else gives 400 |
+| `order` | `desc` | `asc` or `desc` |
+| `search` | none | case-insensitive substring match |
 
 ## Endpoints
 
-| Method | Path | Description | Success |
-|---|---|---|---|
-| GET | `/health` | Liveness check | 200 |
-| GET | `/api/sites` | List all sites | 200 |
-| GET | `/api/sites/:id` | Get one site | 200 |
-| POST | `/api/sites` | Create a site | 201 |
-| PUT | `/api/sites/:id` | Update a site | 200 |
-| DELETE | `/api/sites/:id` | Delete a site | 204 |
+| # | Method | Path | Auth | Success |
+|---|---|---|---|---|
+| 1 | GET | `/health` | none | 200 |
+| 2 | POST | `/api/auth/signup` | none | 201 |
+| 3 | POST | `/api/auth/login` | none | 200 |
+| 4 | POST | `/api/auth/logout` | none | 204 |
+| 5 | GET | `/api/auth/me` | user | 200 |
+| 6 | PATCH | `/api/users/me` | user | 200 |
+| 7 | DELETE | `/api/users/me` | user | 204 |
+| 8 | GET | `/api/sites` | none | 200 |
+| 9 | GET | `/api/sites/stats` | user | 200 |
+| 10 | GET | `/api/sites/:id` | none | 200 |
+| 11 | POST | `/api/sites` | user | 201 |
+| 12 | PUT | `/api/sites/:id` | owner / admin | 200 |
+| 13 | DELETE | `/api/sites/:id` | owner / admin | 204 |
+| 14 | GET | `/api/sites/:siteId/issues` | none | 200 |
+| 15 | POST | `/api/sites/:siteId/issues` | user | 201 |
+| 16 | GET | `/api/issues` | user | 200 |
+| 17 | GET | `/api/issues/:id` | none | 200 |
+| 18 | PUT | `/api/issues/:id` | author / site owner / admin | 200 |
+| 19 | DELETE | `/api/issues/:id` | author / site owner / admin | 204 |
 
----
+### Auth
 
-### GET /health
+**POST `/api/auth/signup`**: create an account and log in (sets the cookie). New accounts are always `USER`.
 
-Returns the service status. Not part of `/api`; used for health checks.
-
-**Response 200**
 ```json
-{ "status": "ok" }
+{ "email": "alice@example.com", "name": "Alice", "password": "at-least-8-chars" }
 ```
 
-```bash
-curl http://localhost:3000/health
-```
+201 returns `{ "data": User }`. 400 invalid input, 409 email already registered.
 
----
+**POST `/api/auth/login`**: `{ "email", "password" }`. 200 returns `{ "data": User }` and sets the cookie. 401 `Invalid email or password` (same message for unknown email and wrong password).
 
-### GET /api/sites
+**POST `/api/auth/logout`**: clears the cookie. 204.
 
-Returns all sites ordered by `id`. An empty table returns `[]`.
+**GET `/api/auth/me`**: the current user. 200 `{ "data": User }`, 401 for guests.
 
-**Response 200**
+### Users
+
+**PATCH `/api/users/me`**: update own profile. Provide `name` and/or `newPassword`. Changing the password requires the correct `currentPassword`.
+
 ```json
-[
-  { "id": 1, "name": "Central Tower", "address": "12 Abay Ave", "city": "Almaty", "status": "active", "created_at": "2026-10-29T23:38:14.566Z" }
-]
+{ "name": "New Name" }
+{ "currentPassword": "old-password", "newPassword": "new-password-8+" }
 ```
 
-```bash
-curl http://localhost:3000/api/sites
-```
+200 `{ "data": User }`. 400 nothing to update / invalid, 401 wrong current password.
 
----
+**DELETE `/api/users/me`**: delete own account together with own sites and issues. 204.
 
-### GET /api/sites/:id
+### Sites
 
-Returns a single site.
+**GET `/api/sites`**: public list.
 
-| Param | In | Description |
-|---|---|---|
-| `id` | path | integer id of the site |
+| Param | Notes |
+|---|---|
+| `search` | matches name, address or city |
+| `status` | `ACTIVE`, `PAUSED`, `COMPLETED` |
+| `city` | exact city, case-insensitive |
+| `mine` | `true` returns only the logged-in user's sites (400 for guests) |
+| `sort` | `createdAt`, `name`, `city`, `status` |
+| `page`, `limit`, `order` | see common params |
 
-**Responses**
-- `200` the `Site` object
-- `400` `{ "error": "Invalid id" }` when `id` is not an integer
-- `404` `{ "error": "Site not found" }`
+Example: `GET /api/sites?search=tower&status=ACTIVE&sort=name&order=asc&page=1&limit=9`
 
-```bash
-curl http://localhost:3000/api/sites/1
-```
+**GET `/api/sites/stats`**: counts for the logged-in user.
 
----
-
-### POST /api/sites
-
-Creates a site.
-
-**Request body**
 ```json
-{ "name": "North Plant", "address": "5 Lenin St", "city": "Astana", "status": "active" }
-```
-`name` is required. `address`, `city` and `status` are optional (`status` defaults to `active`).
-
-**Responses**
-- `201` the created `Site` (including its new `id`)
-- `400` `{ "error": "name is required" }`
-
-```bash
-curl -X POST http://localhost:3000/api/sites \
-  -H "Content-Type: application/json" \
-  -d '{"name":"North Plant","city":"Astana"}'
+{ "data": { "sites": { "ACTIVE": 2, "PAUSED": 1, "COMPLETED": 0 }, "totalSites": 3, "openIssues": 4 } }
 ```
 
----
+`openIssues` counts unresolved issues on the user's sites.
 
-### PUT /api/sites/:id
+**GET `/api/sites/:id`**: one site. 404 if missing, 400 if the id is not a positive integer.
 
-Replaces a site's fields. Send the full object: omitted optional fields are reset (`address`/`city` to `null`, `status` to `active`).
+**POST `/api/sites`**: body `{ "name" (required), "address", "city", "status" }`. 201 `{ "data": Site }`; the owner is the logged-in user.
 
-| Param | In | Description |
-|---|---|---|
-| `id` | path | integer id of the site |
+**PUT `/api/sites/:id`**: partial update of the same fields (at least one). 403 unless owner or admin.
 
-**Request body**
-```json
-{ "name": "North Plant", "address": "5 Lenin St", "city": "Astana", "status": "inactive" }
-```
+**DELETE `/api/sites/:id`**: 204; also deletes the site's issues. 403 unless owner or admin.
 
-**Responses**
-- `200` the updated `Site`
-- `400` `{ "error": "Invalid id" }` or `{ "error": "name is required" }`
-- `404` `{ "error": "Site not found" }`
+### Issues
 
-```bash
-curl -X PUT http://localhost:3000/api/sites/1 \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Central Tower","city":"Almaty","status":"inactive"}'
-```
+**GET `/api/sites/:siteId/issues`**: public list of a site's issues.
 
----
+| Param | Notes |
+|---|---|
+| `status` | `OPEN`, `IN_PROGRESS`, `RESOLVED` |
+| `severity` | `LOW`, `MEDIUM`, `HIGH` |
+| `search` | matches title or description |
+| `sort` | `createdAt`, `severity`, `status`, `title` |
 
-### DELETE /api/sites/:id
+**POST `/api/sites/:siteId/issues`**: any logged-in user can report an issue. Body `{ "title" (required), "description", "severity" }`. 201 `{ "data": Issue }`, 404 if the site does not exist.
 
-Deletes a site.
+**GET `/api/issues`**: the logged-in user's issues. Same filters as above plus `scope`:
 
-| Param | In | Description |
-|---|---|---|
-| `id` | path | integer id of the site |
+- `scope=reported` (default): issues I wrote
+- `scope=mysites`: issues on sites I own
 
-**Responses**
-- `204` no body
-- `400` `{ "error": "Invalid id" }`
-- `404` `{ "error": "Site not found" }`
+**GET `/api/issues/:id`**: one issue (public).
 
-```bash
-curl -X DELETE http://localhost:3000/api/sites/1
-```
+**PUT `/api/issues/:id`**: partial update of `title`, `description`, `severity`, `status`. 403 unless author, owner of the site, or admin.
 
-## Errors
-
-Errors use the shape `{ "error": "<message>" }`. Unexpected server or database failures return `500` with `{ "error": "Internal server error" }`.
+**DELETE `/api/issues/:id`**: 204. Same permission as update.

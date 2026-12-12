@@ -1,101 +1,125 @@
 const express = require('express');
-const pool = require('../db');
+const { z } = require('zod');
+
+const prisma = require('../lib/prisma');
+const validate = require('../middleware/validate');
+const { requireAuth } = require('../middleware/auth');
+const { listQuery, pageMeta } = require('../lib/query');
+const { notFound, forbidden, badRequest } = require('../lib/errors');
+const issuesRouter = require('./siteIssues');
 
 const router = express.Router();
 
-router.get('/', async (req, res) => {
-  try {
-    const result = await pool.query('SELECT * FROM sites ORDER BY id');
-    res.json(result.rows);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: 'Internal server error' });
-  }
+const STATUSES = ['ACTIVE', 'PAUSED', 'COMPLETED'];
+
+const idParams = z.object({ id: z.coerce.number().int().positive() });
+
+const createSchema = z.object({
+  name: z.string().trim().min(1).max(255),
+  address: z.string().trim().max(500).nullish(),
+  city: z.string().trim().max(100).nullish(),
+  status: z.enum(STATUSES).optional(),
+});
+const updateSchema = createSchema.partial().refine((v) => Object.keys(v).length > 0, {
+  message: 'Provide at least one field to update',
 });
 
-router.get('/:id', async (req, res) => {
-  try {
-    const siteId = Number(req.params.id);
-    if (!Number.isInteger(siteId)) {
-      return res.status(400).json({ error: 'Invalid id' });
-    }
-    const result = await pool.query('SELECT * FROM sites WHERE id = $1', [
-      siteId,
-    ]);
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Site not found' });
-    }
-    return res.json(result.rows[0]);
-  } catch (error) {
-    console.error(error);
-    return res.status(500).json({ error: 'Internal server error' });
-  }
+const listSchema = listQuery(['createdAt', 'name', 'city', 'status'], {
+  status: z.enum(STATUSES).optional(),
+  city: z.string().trim().max(100).optional(),
+  mine: z.enum(['true', 'false']).optional(),
 });
 
-router.post('/', async (req, res) => {
-  try {
-    const { name, address, city, status = 'active' } = req.body;
-    if (typeof name !== 'string' || name.trim() === '') {
-      return res.status(400).json({ error: 'name is required' });
-    }
-    const result = await pool.query(
-      `INSERT INTO sites (name, address, city, status)
-       VALUES ($1, $2, $3, $4)
-       RETURNING *`,
-      [name.trim(), address, city, status]
-    );
-    return res.status(201).json(result.rows[0]);
-  } catch (error) {
-    console.error(error);
-    return res.status(500).json({ error: 'Internal server error' });
+const siteInclude = {
+  owner: { select: { id: true, name: true } },
+  _count: { select: { issues: true } },
+};
+
+const canManage = (user, site) => user && (user.role === 'ADMIN' || site.ownerId === user.id);
+
+async function loadSite(id) {
+  const site = await prisma.site.findUnique({ where: { id }, include: siteInclude });
+  if (!site) throw notFound('Site not found');
+  return site;
+}
+
+// GET /api/sites - public list with search / filter / sort / pagination
+router.get('/', validate(listSchema, 'query'), async (req, res) => {
+  const { page, limit, sort, order, search, status, city, mine } = req.valid.query;
+  if (mine === 'true' && !req.user) throw badRequest('Log in to filter by your own sites');
+
+  const where = {};
+  if (status) where.status = status;
+  if (city) where.city = { equals: city, mode: 'insensitive' };
+  if (mine === 'true') where.ownerId = req.user.id;
+  if (search) {
+    where.OR = [
+      { name: { contains: search, mode: 'insensitive' } },
+      { address: { contains: search, mode: 'insensitive' } },
+      { city: { contains: search, mode: 'insensitive' } },
+    ];
   }
+
+  const [total, data] = await Promise.all([
+    prisma.site.count({ where }),
+    prisma.site.findMany({
+      where,
+      include: siteInclude,
+      orderBy: { [sort]: order },
+      skip: (page - 1) * limit,
+      take: limit,
+    }),
+  ]);
+  res.json({ data, meta: pageMeta(page, limit, total) });
 });
 
-router.put('/:id', async (req, res) => {
-  try {
-    const siteId = Number(req.params.id);
-    if (!Number.isInteger(siteId)) {
-      return res.status(400).json({ error: 'Invalid id' });
-    }
-    const { name, address, city, status = 'active' } = req.body;
-    if (typeof name !== 'string' || name.trim() === '') {
-      return res.status(400).json({ error: 'name is required' });
-    }
-    const result = await pool.query(
-      `UPDATE sites
-       SET name = $1, address = $2, city = $3, status = $4
-       WHERE id = $5
-       RETURNING *`,
-      [name.trim(), address, city, status, siteId]
-    );
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Site not found' });
-    }
-    return res.json(result.rows[0]);
-  } catch (error) {
-    console.error(error);
-    return res.status(500).json({ error: 'Internal server error' });
-  }
+// GET /api/sites/stats - counts of own sites by status and open issues (before /:id)
+router.get('/stats', requireAuth, async (req, res) => {
+  const [byStatus, openIssues] = await Promise.all([
+    prisma.site.groupBy({ by: ['status'], where: { ownerId: req.user.id }, _count: { _all: true } }),
+    prisma.issue.count({ where: { site: { ownerId: req.user.id }, status: { not: 'RESOLVED' } } }),
+  ]);
+  const sites = Object.fromEntries(STATUSES.map((s) => [s, 0]));
+  byStatus.forEach((r) => (sites[r.status] = r._count._all));
+  res.json({ data: { sites, totalSites: Object.values(sites).reduce((a, b) => a + b, 0), openIssues } });
 });
 
-router.delete('/:id', async (req, res) => {
-  try {
-    const siteId = Number(req.params.id);
-    if (!Number.isInteger(siteId)) {
-      return res.status(400).json({ error: 'Invalid id' });
-    }
-    const result = await pool.query(
-      'DELETE FROM sites WHERE id = $1 RETURNING id',
-      [siteId]
-    );
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Site not found' });
-    }
-    return res.status(204).send();
-  } catch (error) {
-    console.error(error);
-    return res.status(500).json({ error: 'Internal server error' });
-  }
+// GET /api/sites/:id - public
+router.get('/:id', validate(idParams, 'params'), async (req, res) => {
+  const site = await loadSite(req.valid.params.id);
+  res.json({ data: site });
 });
+
+// POST /api/sites
+router.post('/', requireAuth, validate(createSchema), async (req, res) => {
+  const site = await prisma.site.create({
+    data: { ...req.valid.body, ownerId: req.user.id },
+    include: siteInclude,
+  });
+  res.status(201).json({ data: site });
+});
+
+// PUT /api/sites/:id - owner or admin
+router.put('/:id', requireAuth, validate(idParams, 'params'), validate(updateSchema), async (req, res) => {
+  const existing = await loadSite(req.valid.params.id);
+  if (!canManage(req.user, existing)) throw forbidden('Only the owner can edit this site');
+  const site = await prisma.site.update({
+    where: { id: existing.id },
+    data: req.valid.body,
+    include: siteInclude,
+  });
+  res.json({ data: site });
+});
+
+// DELETE /api/sites/:id - owner or admin
+router.delete('/:id', requireAuth, validate(idParams, 'params'), async (req, res) => {
+  const existing = await loadSite(req.valid.params.id);
+  if (!canManage(req.user, existing)) throw forbidden('Only the owner can delete this site');
+  await prisma.site.delete({ where: { id: existing.id } });
+  res.status(204).end();
+});
+
+// /api/sites/:siteId/issues (list + create)
+router.use('/:siteId/issues', issuesRouter);
 
 module.exports = router;
